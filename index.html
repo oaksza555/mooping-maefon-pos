@@ -1303,6 +1303,7 @@
     const getApiUrl = () => (typeof GAS_API_URL === 'string' ? GAS_API_URL.trim() : '');
     const IS_GAS = IS_GAS_NATIVE || Boolean(getApiUrl());
     let isSyncing = false;
+    let pendingWrites = 0;
 
     function setSyncStatus(mode, text) {
       const dot = document.getElementById('sync-dot');
@@ -1410,6 +1411,43 @@
       return true;
     }
 
+    function bgSyncWrite(fnName, args, onSuccess, busyText = 'กำลังซิงค์เบื้องหลัง...') {
+      const apiUrl = getApiUrl();
+      if (!IS_GAS_NATIVE && !apiUrl) return false;
+      pendingWrites += 1;
+      setSyncStatus('busy', busyText);
+      const done = (res) => {
+        pendingWrites = Math.max(0, pendingWrites - 1);
+        if (pendingWrites === 0) setSyncStatus('ok', 'Google Sheets • ซิงค์แล้ว');
+        if (onSuccess) onSuccess(res);
+      };
+      const fail = (err) => {
+        pendingWrites = Math.max(0, pendingWrites - 1);
+        setSyncStatus('error', 'ซิงค์ไม่สำเร็จ (กด ↻ เพื่อลองใหม่)');
+        showToast('ซิงค์ไม่สำเร็จ: ' + (err && err.message ? err.message : err), 'error');
+      };
+
+      if (IS_GAS_NATIVE) {
+        const runner = google.script.run.withSuccessHandler(done).withFailureHandler(fail);
+        if (Array.isArray(args)) runner[fnName](...args);
+        else runner[fnName]();
+        return true;
+      }
+
+      fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: fnName, args: Array.isArray(args) ? args : [], fast: true })
+      })
+        .then(r => r.json())
+        .then(json => {
+          if (!json || json.ok === false) throw new Error((json && json.error) || 'API error');
+          done(json.data);
+        })
+        .catch(fail);
+      return true;
+    }
+
     function pullFromSheets(silent = false) {
       const apiUrl = getApiUrl();
       if (!IS_GAS_NATIVE && !apiUrl) {
@@ -1417,7 +1455,9 @@
         if (!silent) showToast('กรุณาวาง URL script.google.com ในตัวแปร GAS_API_URL ด้านบนของสคริปต์ค่ะ', 'info');
         return;
       }
+      if (silent && (isSyncing || pendingWrites > 0)) return;
       gasCall('getAppState', [], remote => {
+        if (pendingWrites > 0) return;
         applyRemoteState(remote);
         if (!silent) showToast('ซิงค์ข้อมูลล่าสุดจาก Google Sheets แล้ว');
       }, 'กำลังโหลด...');
@@ -2318,20 +2358,8 @@
         status: 'completed'
       };
 
-      if (IS_GAS) {
-        gasCall('createOrder', [order], res => {
-          if (res && res.state) applyRemoteState(res.state);
-          playBeep(980, 0.12, 0.08);
-          closePaymentModal();
-          clearCart();
-          const savedOrder = (res && res.order) ? res.order : order;
-          showReceiptModal(savedOrder);
-          showToast(`บันทึกบิล ${savedOrder.id} ลง Google Sheets แล้ว`);
-        }, 'กำลังบันทึกบิล...');
-        return;
-      }
-
-      // Fallback local mode (ตัดสต็อกตัวเซ็ต + สินค้าที่ขายแยกอัตโนมัติ)
+      // Optimistic UI: ตัดสต็อก + ออกสลิปทันทีไม่ต้องยืนรอ Google Sheets
+      const tempId = order.id;
       adjustStockForOrderItems(order.items, -1);
       state.orders.unshift(order);
       state.nextOrderNum += 1;
@@ -2341,7 +2369,26 @@
       clearCart();
       updateHeader();
       showReceiptModal(order);
-      showToast(`บันทึกบิล ${order.id} เรียบร้อยแล้ว`);
+      showToast(`บันทึกบิล ${order.id} แล้ว`);
+
+      if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+        bgSyncWrite('createOrder', [order], res => {
+          if (res && res.order) {
+            const idx = state.orders.findIndex(o => o.id === tempId);
+            if (idx !== -1 && res.order.id !== tempId) {
+              state.orders[idx].id = res.order.id;
+              state.orders[idx].queue = res.order.queue;
+            }
+          }
+          if (res && res.nextOrderNum) {
+            state.nextOrderNum = Math.max(state.nextOrderNum, Number(res.nextOrderNum));
+          } else if (res && res.state && res.state.nextOrderNum) {
+            state.nextOrderNum = Math.max(state.nextOrderNum, Number(res.state.nextOrderNum));
+          }
+          saveState();
+          updateHeader();
+        }, 'กำลังบันทึกบิล...');
+      }
     }
 
     // =========================================================================
@@ -2490,19 +2537,15 @@
             `ยกเลิกบิล ${order.id}`,
             `ต้องการยกเลิกบิลยอด ${formatMoney(order.total)} และคืนสต็อกสินค้าใช่ไหมคะ?`,
             () => {
-              if (IS_GAS) {
-                gasCall('voidOrder', [order.id], remote => {
-                  applyRemoteState(remote);
-                  showToast(`ยกเลิกบิล ${order.id} และคืนสต็อกแล้ว`, 'info');
-                }, 'กำลังยกเลิกบิล...');
-                return;
-              }
               order.status = 'voided';
               adjustStockForOrderItems(order.items, +1);
               saveState();
               updateHeader();
               renderOrders();
               showToast(`ยกเลิกบิล ${order.id} และคืนสต็อกแล้ว`, 'info');
+              if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+                bgSyncWrite('voidOrder', [order.id], null, 'กำลังยกเลิกบิล...');
+              }
             },
             'ยกเลิกบิล'
           );
@@ -2565,26 +2608,24 @@
           const prod = state.products.find(x => x.id === btn.dataset.stockAdj);
           if (!prod) return;
           const delta = Number(btn.dataset.delta);
-          if (IS_GAS) {
-            gasCall('adjustProductStock', [prod.id, delta], applyRemoteState, 'อัปเดตสต็อก...');
-            return;
-          }
           prod.stock = Math.max(0, prod.stock + delta);
           saveState();
           renderStockTable();
+          if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+            bgSyncWrite('adjustProductStock', [prod.id, delta], null, 'อัปเดตสต็อก...');
+          }
         });
       });
       tbody.querySelectorAll('[data-toggle-active]').forEach(btn => {
         btn.addEventListener('click', () => {
           const prod = state.products.find(x => x.id === btn.dataset.toggleActive);
           if (!prod) return;
-          if (IS_GAS) {
-            gasCall('toggleProductActive', [prod.id], applyRemoteState, 'อัปเดตสถานะ...');
-            return;
-          }
           prod.active = !prod.active;
           saveState();
           renderStockTable();
+          if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+            bgSyncWrite('toggleProductActive', [prod.id], null, 'อัปเดตสถานะ...');
+          }
         });
       });
       tbody.querySelectorAll('[data-edit-prod]').forEach(btn => {
@@ -2595,19 +2636,14 @@
           const prod = state.products.find(x => x.id === btn.dataset.delProd);
           if (!prod) return;
           openConfirmModal('ลบเมนูสินค้า', `ต้องการลบเมนู "${prod.name}" ออกจากระบบใช่ไหมคะ?`, () => {
-            if (IS_GAS) {
-              gasCall('deleteProduct', [prod.id], remote => {
-                cart = cart.filter(c => c.id !== prod.id);
-                applyRemoteState(remote);
-                showToast(`ลบเมนู "${prod.name}" แล้ว`, 'info');
-              }, 'กำลังลบเมนู...');
-              return;
-            }
             state.products = state.products.filter(x => x.id !== prod.id);
             cart = cart.filter(c => c.id !== prod.id);
             saveState();
             renderStockTable();
             showToast(`ลบเมนู "${prod.name}" แล้ว`, 'info');
+            if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+              bgSyncWrite('deleteProduct', [prod.id], null, 'กำลังลบเมนู...');
+            }
           }, 'ลบเมนู');
         });
       });
@@ -2863,17 +2899,13 @@
             const tx = state.cashflow.transactions.find(x => x.id === btn.dataset.delCf);
             if (!tx) return;
             openConfirmModal('ลบรายการรับ-จ่าย', `ต้องการลบรายการ "${tx.category}" จำนวน ${formatMoney(tx.amount)} ใช่ไหมคะ?`, () => {
-              if (IS_GAS) {
-                gasCall('deleteCashflowTx', [tx.id], remote => {
-                  applyRemoteState(remote);
-                  showToast('ลบรายการจาก Google Sheets แล้ว', 'info');
-                }, 'กำลังลบรายการ...');
-                return;
-              }
               state.cashflow.transactions = state.cashflow.transactions.filter(x => x.id !== tx.id);
               saveState();
               renderCashflow();
               showToast('ลบรายการเรียบร้อยแล้ว', 'info');
+              if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+                bgSyncWrite('deleteCashflowTx', [tx.id], null, 'กำลังลบรายการ...');
+              }
             }, 'ลบรายการ');
           });
         });
@@ -3358,17 +3390,13 @@
           promptpay: document.getElementById('setting-promptpay').value.trim(),
           footer: document.getElementById('setting-footer').value.trim()
         };
-        if (IS_GAS) {
-          gasCall('saveShopSettings', [nextShop], remote => {
-            applyRemoteState(remote);
-            showToast('บันทึกข้อมูลร้านค้าลง Google Sheets แล้ว');
-          }, 'กำลังบันทึก...');
-          return;
-        }
         state.shop = nextShop;
         saveState();
         updateHeader();
         showToast('บันทึกข้อมูลร้านค้าเรียบร้อยแล้ว');
+        if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+          bgSyncWrite('saveShopSettings', [nextShop], null, 'กำลังบันทึกข้อมูลร้าน...');
+        }
       });
 
       // Product Modal
@@ -3454,21 +3482,14 @@
         };
         if (!payload.name) return;
 
-        if (IS_GAS) {
-          gasCall('upsertProduct', [{ id: id || '', ...payload }], remote => {
-            applyRemoteState(remote);
-            closeProductModal();
-            showToast(`${id ? 'แก้ไข' : 'เพิ่ม'}เมนู "${payload.name}" ลง Google Sheets แล้ว`);
-          }, 'กำลังบันทึกเมนู...');
-          return;
-        }
+        const finalId = id || ('p_' + Date.now());
         if (id) {
           const existing = state.products.find(p => p.id === id);
           if (existing) Object.assign(existing, payload);
           showToast(`แก้ไขเมนู "${payload.name}" แล้ว`);
         } else {
           state.products.push({
-            id: 'p_' + Date.now(),
+            id: finalId,
             ...payload,
             active: true,
             image: '',
@@ -3479,6 +3500,9 @@
         saveState();
         closeProductModal();
         renderStockTable();
+        if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+          bgSyncWrite('upsertProduct', [{ id: finalId, ...payload }], null, 'กำลังบันทึกเมนู...');
+        }
       });
 
       // Dashboard Actions
@@ -3536,24 +3560,16 @@
         const category = document.getElementById('cf-category').value;
         const paymentMethod = document.getElementById('cf-method').value;
         const note = document.getElementById('cf-note').value.trim();
-        const txObj = { type: cfModalType, category, amount, paymentMethod, note };
-        if (IS_GAS) {
-          gasCall('addCashflowTx', [txObj], remote => {
-            applyRemoteState(remote);
-            closeCfModal();
-            showToast(`บันทึก${cfModalType === 'income' ? 'รายรับ' : 'รายจ่าย'} "${category}" ลง Google Sheets แล้ว`);
-          }, 'กำลังบันทึกบัญชี...');
-          return;
-        }
-        state.cashflow.transactions.unshift({
-          id: 'cf_' + Date.now(),
-          timestamp: new Date().toISOString(),
-          ...txObj
-        });
+        const txId = 'cf_' + Date.now();
+        const txObj = { id: txId, timestamp: new Date().toISOString(), type: cfModalType, category, amount, paymentMethod, note };
+        state.cashflow.transactions.unshift(txObj);
         saveState();
         closeCfModal();
         renderCashflow();
         showToast(`บันทึก${cfModalType === 'income' ? 'รายรับ' : 'รายจ่าย'} "${category}" ${formatMoney(amount)} แล้ว`);
+        if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+          bgSyncWrite('addCashflowTx', [txObj], null, 'กำลังบันทึกบัญชี...');
+        }
       });
 
       document.getElementById('close-float-modal-btn').addEventListener('click', closeFloatModal);
@@ -3566,19 +3582,14 @@
       document.getElementById('float-form').addEventListener('submit', e => {
         e.preventDefault();
         const val = Math.max(0, Math.round(Number(document.getElementById('float-amount-input').value) || 0));
-        if (IS_GAS) {
-          gasCall('setOpeningFloat', [val], remote => {
-            applyRemoteState(remote);
-            closeFloatModal();
-            showToast(`อัปเดตเงินทอนเปิดร้านเป็น ${formatMoney(val)} ใน Google Sheets แล้ว`);
-          }, 'กำลังบันทึก...');
-          return;
-        }
         state.cashflow.openingFloat = val;
         saveState();
         closeFloatModal();
         renderCashflow();
         showToast(`ตั้งค่าเงินทอนเปิดร้านเป็น ${formatMoney(val)} แล้ว`);
+        if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
+          bgSyncWrite('setOpeningFloat', [val], null, 'กำลังบันทึกเงินทอน...');
+        }
       });
 
       // Manual Sync Refresh Button
@@ -3603,8 +3614,8 @@
       if (IS_GAS_NATIVE || Boolean(getApiUrl())) {
         pullFromSheets(true);
         setInterval(() => {
-          if (!document.hidden && !isSyncing) pullFromSheets(true);
-        }, 30000);
+          if (!document.hidden && !isSyncing && pendingWrites === 0) pullFromSheets(true);
+        }, 180000);
       } else {
         setSyncStatus('ok', 'โหมดทดลอง (ในเครื่อง)');
       }
